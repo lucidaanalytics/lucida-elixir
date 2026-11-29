@@ -16,4 +16,5 @@ jobs:
         with:
           elixir-version: "1.18"
           otp-version: "27"
+      - run: mix deps.get
       - run: mix test

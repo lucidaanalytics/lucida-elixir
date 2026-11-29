@@ -11,11 +11,14 @@ defmodule Lucida.Client do
   `:flag_poll_ms` (60000, definitions poll interval), `:only_evaluate_locally` (default true: flags
   undecidable locally read as `nil`; set false to ask `POST /v1/flags` for them), `:app_contexts`
   (flags scoped to other app contexts are dropped), `:fallbacks` (`%{flag_key => value}` served with reason
-  `"fallback"` and no exposure when a flag read fails or the flag is unknown), `:disabled`, `:http` (module implementing `Lucida.Http`), `:name`.
+  `"fallback"` and no exposure when a flag read fails or the flag is unknown), `:disabled`, `:http` (module implementing `Lucida.Http`), `:name`,
+  `:super_properties` (initial `register/2` map), `:test_mode` (events stay in memory, nothing is sent: see `Lucida.Test`),
+  `:definitions_cache` (a `Lucida.DefinitionsCache` module or `{module, arg}`: definitions load from it at start and are written
+  to it after each successful poll, so a cold start evaluates flags before the first fetch).
   """
   use GenServer
 
-  alias Lucida.{Context, Evaluator, Event, FlagSnapshot, RemoteFlags}
+  alias Lucida.{Context, DefinitionsCache, Evaluator, Event, FlagSnapshot, RemoteFlags}
 
   # -- API ------------------------------------------------------------------------------------
 
@@ -39,6 +42,54 @@ defmodule Lucida.Client do
       end
 
     GenServer.cast(server, {:enqueue, Event.build(distinct_id, event, props, opts)})
+  end
+
+  @doc "Super properties: merged into every event this client sends; an event's own properties win."
+  def register(server, properties) when is_map(properties), do: GenServer.call(server, {:register, properties})
+
+  @doc "Removes one super property."
+  def unregister(server, key), do: GenServer.call(server, {:unregister, key})
+
+  @doc """
+  Historical import: sends `events` (maps with `distinct_id`, `event`, `timestamp`, optional `properties`, `uuid`, `set`,
+  `set_once`) to `POST /v1/s2s/batch` with the secret key, timestamps preserved, 1000 per request. Super properties apply.
+  `{:ok, sent}`, or `{:error, {:status, code, sent_so_far}}` at the first failed chunk. Needs `:secret_key`.
+  """
+  def import_events(server, events) when is_list(events) do
+    cfg = GenServer.call(server, :config)
+    unless cfg.secret || cfg.test, do: raise(ArgumentError, "import_events requires :secret_key")
+
+    built =
+      for e <- events do
+        e = Map.new(e, fn {k, v} -> {to_string(k), v} end)
+        opts = [timestamp: e["timestamp"], uuid: e["uuid"], set: e["set"], set_once: e["set_once"]]
+        ev = Event.build(e["distinct_id"], e["event"], e["properties"] || %{}, opts)
+        update_in(ev["properties"], &Map.merge(cfg.super, &1))
+      end
+
+    cond do
+      cfg.disabled ->
+        {:ok, 0}
+
+      cfg.test ->
+        :ok = GenServer.call(server, {:captured, built})
+        {:ok, length(built)}
+
+      true ->
+        import_chunks(cfg, Enum.chunk_every(built, 1_000), 0)
+    end
+  end
+
+  defp import_chunks(_cfg, [], sent), do: {:ok, sent}
+
+  defp import_chunks(cfg, [batch | rest], sent) do
+    body = JSON.encode!(%{"batch" => batch, "sent_at" => Event.iso(nil)})
+
+    case cfg.http.request(:post, cfg.host <> "/v1/s2s/batch", [{"authorization", "Bearer #{cfg.secret}"}], body) do
+      {:ok, %{status: st}} when st in 200..299 -> import_chunks(cfg, rest, sent + length(batch))
+      {:ok, %{status: st}} -> {:error, {:status, st, sent}}
+      other -> {:error, {other, sent}}
+    end
   end
 
   @doc "Captures with the ambient `Lucida.Context` (set by `Lucida.Plug`): its distinct id and request properties; explicit `properties` win."
@@ -213,11 +264,16 @@ defmodule Lucida.Client do
       defs: nil,
       app_contexts: opts[:app_contexts] || [],
       etag: nil,
-      seen: MapSet.new()
+      seen: MapSet.new(),
+      super: Map.new(opts[:super_properties] || %{}),
+      test: opts[:test_mode] || false,
+      captured: [],
+      defs_cache: opts[:definitions_cache]
     }
 
+    s = %{s | defs: DefinitionsCache.get(s.defs_cache)}
     Process.send_after(self(), :tick, s.interval)
-    if s.secret && !s.disabled, do: {:ok, s, {:continue, :reload}}, else: {:ok, s}
+    if s.secret && !s.disabled && !s.test, do: {:ok, s, {:continue, :reload}}, else: {:ok, s}
   end
 
   @impl true
@@ -239,7 +295,9 @@ defmodule Lucida.Client do
         {s.queue, s.qlen, s.dropped, s}
       end
 
-    s = %{s | queue: :queue.in(e, queue), qlen: qlen + 1, dropped: dropped}
+    e = update_in(e["properties"], &Map.merge(s.super, &1))
+    captured = if s.test, do: [e | s.captured], else: s.captured
+    s = %{s | queue: :queue.in(e, queue), qlen: qlen + 1, dropped: dropped, captured: captured}
     if s.qlen >= s.flush_at, do: {:noreply, elem(drain(s), 1)}, else: {:noreply, s}
   end
 
@@ -272,7 +330,13 @@ defmodule Lucida.Client do
   def handle_call(:dropped, _from, s), do: {:reply, s.dropped, s}
 
   def handle_call(:config, _from, s),
-    do: {:reply, Map.take(s, [:api_key, :secret, :host, :http, :only_local, :disabled, :fallbacks]), s}
+    do: {:reply, Map.take(s, [:api_key, :secret, :host, :http, :only_local, :disabled, :fallbacks, :super, :test]), s}
+
+  def handle_call({:register, props}, _from, s), do: {:reply, :ok, %{s | super: Map.merge(s.super, props)}}
+  def handle_call({:unregister, key}, _from, s), do: {:reply, :ok, %{s | super: Map.delete(s.super, key)}}
+  def handle_call(:captured, _from, s), do: {:reply, Enum.reverse(s.captured), s}
+  def handle_call({:captured, events}, _from, s), do: {:reply, :ok, %{s | captured: Enum.reverse(events, s.captured)}}
+  def handle_call(:reset_captured, _from, s), do: {:reply, :ok, %{s | captured: [], queue: :queue.new(), qlen: 0}}
 
   # Bounded LRU of identify/group calls already sent: key => last-use sequence, oldest evicted past 1000.
   # Replies with the uuid to send a fresh call under (nil when already sent); a dropped batch frees it again.
@@ -363,6 +427,8 @@ defmodule Lucida.Client do
   # Exponential backoff with jitter: 50%..100% of min(30s, 1s * 2^n).
   defp backoff(n), do: round(min(30_000, 1_000 * Integer.pow(2, min(n, 10))) * (0.5 + :rand.uniform() / 2))
 
+  defp post(%{test: true}, _payload), do: {:ok, 200}
+
   defp post(s, payload) do
     body = JSON.encode!(payload)
     {body, url} = if byte_size(body) >= 1024, do: {:zlib.gzip(body), "#{s.host}/v1/batch?compression=gzip"}, else: {body, "#{s.host}/v1/batch"}
@@ -388,6 +454,7 @@ defmodule Lucida.Client do
       else
         case JSON.decode(body) do
           {:ok, %{"flags" => flags}} when is_list(flags) ->
+            DefinitionsCache.put(s.defs_cache, flags)
             {true, %{s | defs: flags, etag: List.keyfind(rh, "etag", 0) |> then(&(&1 && elem(&1, 1)))}}
 
           _ ->
